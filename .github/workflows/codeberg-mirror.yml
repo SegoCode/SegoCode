@@ -25,13 +25,20 @@ jobs:
       GIT_TERMINAL_PROMPT: 0
     steps:
       - name: Mirror public repositories
+        id: mirror
         shell: bash
         run: |
           set -euo pipefail
 
+          workdir="$RUNNER_TEMP/codeberg-mirror"
+          rm -rf "$workdir"
+          mkdir -p "$workdir"
+
+          cat <<'EOF' > "$workdir/helpers.sh"
           codeberg_api() {
             curl --fail-with-body --silent --show-error \
               --connect-timeout 20 --max-time 120 \
+              --retry 3 --retry-delay 5 --retry-all-errors \
               --header "Authorization: token $CODEBERG_TOKEN" \
               --header 'Content-Type: application/json' \
               "$@"
@@ -42,6 +49,7 @@ jobs:
 
             if ! status="$(curl --silent --show-error \
               --connect-timeout 20 --max-time 120 \
+              --retry 3 --retry-delay 5 --retry-all-errors \
               --output /dev/null --write-out '%{http_code}' \
               --request DELETE \
               --header "Authorization: token $CODEBERG_TOKEN" \
@@ -56,56 +64,22 @@ jobs:
             fi
           }
 
-          if [[ -z "$CODEBERG_TOKEN" ]]; then
-            echo 'The CODEBERG_TOKEN secret is not configured.' >&2
-            exit 1
-          fi
+          mirror_repo() {
+            local name="$1" default_branch="$2"
+            local repo="$workdir/$name.git"
 
-          codeberg_login="$(codeberg_api "$CODEBERG_API/user" | jq -r '.login')"
-          if [[ "${codeberg_login,,}" != "${CODEBERG_OWNER,,}" ]]; then
-            echo "CODEBERG_TOKEN belongs to '$codeberg_login', not '$CODEBERG_OWNER'." >&2
-            exit 1
-          fi
-
-          workdir="$(mktemp -d)"
-          trap 'rm -rf "$workdir"' EXIT
-
-          gh api --paginate \
-            "users/$GITHUB_OWNER/repos?type=owner&per_page=100" \
-            --jq '.[] | select(.private == false) | [.name, .default_branch] | @tsv' \
-            | sort -u > "$workdir/github-repos.tsv"
-          cut -f1 "$workdir/github-repos.tsv" > "$workdir/github-repos.txt"
-
-          if [[ ! -s "$workdir/github-repos.txt" ]]; then
-            echo 'GitHub returned no public repositories; refusing to delete backups.' >&2
-            exit 1
-          fi
-
-          # Finish every GitHub clone before making any destructive Codeberg change.
-          while IFS= read -r name; do
-            echo "Cloning $GITHUB_OWNER/$name"
-            git clone --bare --quiet \
-              "https://github.com/$GITHUB_OWNER/$name.git" \
-              "$workdir/$name.git"
-          done < "$workdir/github-repos.txt"
-
-          while IFS=$'\t' read -r name default_branch; do
-            repo="$workdir/$name.git"
             echo "Recreating $CODEBERG_OWNER/$name"
+            delete_codeberg_repo "$name" || return 1
 
-            delete_codeberg_repo "$name"
             codeberg_api \
               --request POST \
               --data "$(jq -cn \
                 --arg name "$name" \
                 --arg default_branch "$default_branch" \
                 '{name: $name, default_branch: $default_branch, private: false, auto_init: false}')" \
-              "$CODEBERG_API/user/repos" > /dev/null
+              "$CODEBERG_API/user/repos" > /dev/null || return 1
 
-            git -C "$repo" remote add codeberg \
-              "https://codeberg.org/$CODEBERG_OWNER/$name.git"
-
-            refspecs=()
+            local refspecs=()
             if [[ -n "$(git -C "$repo" for-each-ref --format='%(refname)' refs/heads)" ]]; then
               refspecs+=('+refs/heads/*:refs/heads/*')
             fi
@@ -119,15 +93,69 @@ jobs:
               git -C "$repo" \
                 -c credential.username="$CODEBERG_OWNER" \
                 -c credential.helper='!f() { echo "password=$CODEBERG_TOKEN"; }; f' \
-                push --quiet codeberg "${refspecs[@]}"
+                push --quiet "https://codeberg.org/$CODEBERG_OWNER/$name.git" "${refspecs[@]}" || return 1
+            fi
+          }
+          EOF
+
+          # shellcheck source=/dev/null
+          source "$workdir/helpers.sh"
+
+          if [[ -z "$CODEBERG_TOKEN" ]]; then
+            echo 'The CODEBERG_TOKEN secret is not configured.' >&2
+            exit 1
+          fi
+
+          codeberg_login="$(codeberg_api "$CODEBERG_API/user" | jq -r '.login')"
+          if [[ "${codeberg_login,,}" != "${CODEBERG_OWNER,,}" ]]; then
+            echo "CODEBERG_TOKEN belongs to '$codeberg_login', not '$CODEBERG_OWNER'." >&2
+            exit 1
+          fi
+
+          gh api --paginate \
+            "users/$GITHUB_OWNER/repos?type=owner&per_page=100" \
+            --jq '.[] | select(.private == false) | [.name, .default_branch] | @tsv' \
+            | sort -u > "$workdir/github-repos.tsv"
+          cut -f1 "$workdir/github-repos.tsv" > "$workdir/github-repos.txt"
+
+          if [[ ! -s "$workdir/github-repos.txt" ]]; then
+            echo 'GitHub returned no public repositories; refusing to delete backups.' >&2
+            exit 1
+          fi
+
+          : > "$workdir/failed-repos.tsv"
+          : > "$workdir/cloned-repos.tsv"
+
+          # Finish every GitHub clone before making any destructive Codeberg change.
+          while IFS=$'\t' read -r name default_branch; do
+            echo "Cloning $GITHUB_OWNER/$name"
+            if git clone --bare --quiet \
+              "https://github.com/$GITHUB_OWNER/$name.git" \
+              "$workdir/$name.git"; then
+              printf '%s\t%s\n' "$name" "$default_branch" >> "$workdir/cloned-repos.tsv"
+            else
+              echo "::warning title=Clone failed::Failed to clone $GITHUB_OWNER/$name; queued for retry."
+              printf '%s\t%s\n' "$name" "$default_branch" >> "$workdir/failed-repos.tsv"
             fi
           done < "$workdir/github-repos.tsv"
+
+          mirrored=0
+          while IFS=$'\t' read -r name default_branch; do
+            if mirror_repo "$name" "$default_branch"; then
+              mirrored=$((mirrored + 1))
+            else
+              echo "::warning title=Mirror failed::Failed to mirror $CODEBERG_OWNER/$name; queued for retry."
+              printf '%s\t%s\n' "$name" "$default_branch" >> "$workdir/failed-repos.tsv"
+            fi
+          done < "$workdir/cloned-repos.tsv"
 
           : > "$workdir/codeberg-repos.txt"
           page=1
           while true; do
-            response="$(codeberg_api \
-              "$CODEBERG_API/user/repos?limit=50&page=$page")"
+            if ! response="$(codeberg_api "$CODEBERG_API/user/repos?limit=50&page=$page")"; then
+              echo "::warning title=Stale cleanup skipped::Could not list Codeberg repositories on page $page."
+              break
+            fi
             count="$(jq 'length' <<< "$response")"
             if (( count == 0 )); then
               break
@@ -138,16 +166,95 @@ jobs:
               <<< "$response" >> "$workdir/codeberg-repos.txt"
             page=$((page + 1))
           done
-          sort -u -o "$workdir/codeberg-repos.txt" "$workdir/codeberg-repos.txt"
 
-          comm -23 \
-            "$workdir/codeberg-repos.txt" \
-            "$workdir/github-repos.txt" > "$workdir/stale-repos.txt"
+          if [[ -s "$workdir/codeberg-repos.txt" ]]; then
+            sort -u -o "$workdir/codeberg-repos.txt" "$workdir/codeberg-repos.txt"
+            comm -23 \
+              "$workdir/codeberg-repos.txt" \
+              "$workdir/github-repos.txt" > "$workdir/stale-repos.txt"
 
-          while IFS= read -r name; do
+            while IFS= read -r name; do
+              [[ -z "$name" ]] && continue
+              echo "Deleting stale Codeberg repository: $name"
+              if ! delete_codeberg_repo "$name"; then
+                echo "::warning title=Stale delete failed::Could not delete stale repository $CODEBERG_OWNER/$name."
+              fi
+            done < "$workdir/stale-repos.txt"
+          fi
+
+          failed_count="$(wc -l < "$workdir/failed-repos.tsv" | tr -d ' ')"
+          total_count="$(wc -l < "$workdir/github-repos.txt" | tr -d ' ')"
+          echo "Mirrored $mirrored/$total_count public repositories ($failed_count queued for retry)."
+
+          {
+            echo "## Codeberg Mirror"
+            echo "- Initial pass: **$mirrored / $total_count** mirrored"
+            if (( failed_count > 0 )); then
+              echo "- Queued for retry ($failed_count): $(cut -f1 "$workdir/failed-repos.tsv" | paste -sd ', ' -)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if (( failed_count > 0 )); then
+            echo "has_failures=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_failures=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Retry failed repositories
+        if: ${{ !cancelled() && steps.mirror.outputs.has_failures == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          workdir="$RUNNER_TEMP/codeberg-mirror"
+          # shellcheck source=/dev/null
+          source "$workdir/helpers.sh"
+
+          echo "Waiting 15s before retrying failed repositories..."
+          sleep 15
+
+          recovered=()
+          still_failed=()
+
+          while IFS=$'\t' read -r name default_branch; do
             [[ -z "$name" ]] && continue
-            echo "Deleting stale Codeberg repository: $name"
-            delete_codeberg_repo "$name"
-          done < "$workdir/stale-repos.txt"
+            repo="$workdir/$name.git"
 
-          echo "Mirrored $(wc -l < "$workdir/github-repos.txt") public repositories."
+            if [[ ! -d "$repo" ]]; then
+              echo "Retrying clone of $GITHUB_OWNER/$name"
+              if ! git clone --bare --quiet \
+                "https://github.com/$GITHUB_OWNER/$name.git" \
+                "$repo"; then
+                echo "::error title=Retry failed::Failed to clone $GITHUB_OWNER/$name on retry."
+                still_failed+=("$name")
+                continue
+              fi
+            fi
+
+            echo "Retrying mirror of $CODEBERG_OWNER/$name"
+            if mirror_repo "$name" "$default_branch"; then
+              recovered+=("$name")
+            else
+              echo "::error title=Retry failed::Failed to mirror $CODEBERG_OWNER/$name on retry."
+              still_failed+=("$name")
+            fi
+          done < "$workdir/failed-repos.tsv"
+
+          {
+            if (( ${#recovered[@]} > 0 )); then
+              echo "- Recovered on retry (${#recovered[@]}): $(IFS=', '; echo "${recovered[*]}")"
+            fi
+            if (( ${#still_failed[@]} > 0 )); then
+              echo "- Failed after retry (${#still_failed[@]}): $(IFS=', '; echo "${still_failed[*]}")"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if (( ${#still_failed[@]} > 0 )); then
+            echo "Failed to mirror after retry: ${still_failed[*]}" >&2
+            exit 1
+          fi
+
+      - name: Clean up workdir
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/codeberg-mirror"
