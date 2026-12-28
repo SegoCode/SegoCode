@@ -1,6 +1,6 @@
 <img align="right" width="140" height="123" alt="octocat" src="https://github.com/SegoCode/SegoCode/blob/main/media/mona-loading-edited-apng.png">
 
-Coding **{{ ACCOUNT_AGE }}** years for fun in github and web backend dev employed.<br/>
+Coding **{{ ACCOUNT_AGE }}** years and **7 without AI** for fun in github and backend engineered employed.<br/>
 Making tiny and simple things which have **{{ STARS }}** stars across **{{ REPOSITORIES }}** repositories.<br/>
 Also, highly obsession with privacy.<br/>
 
